@@ -10,6 +10,8 @@ EQ -> De-plosive (where needed) -> Mouth De-click -> Spectral De-noise -> Gate -
     im4x-chain config [--init [--force]] [--path] [--config PATH]
     im4x-chain import-rx [PRESET] [--eq] [--dry-run] [--config PATH]
     im4x-chain plugins [NAME] [--config PATH]
+    im4x-chain setup-rx [--vst3-dir DIR ... | --clear] [--probe] [--config PATH]
+    im4x-chain check-rx [--config PATH]
 
 Files are changed in place unless ``-o`` is given. Exit code 1 if any file failed.
 Settings: built-in defaults < the config file (``im4x-chain config --path``) < flags.
@@ -20,8 +22,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
-from im4x_chain import audio_chain, config
+from im4x_chain import audio_chain, config, rx_plugins
 from im4x_chain.eq import DEFAULT_BANDS
 
 
@@ -33,16 +36,58 @@ def _given(**kw) -> dict:
     return {k: v for k, v in kw.items() if v is not None}
 
 
+def _stages(cfg, a):
+    st = {**{s: True for s in config.STAGES}, **cfg.get("stages", {})}
+    for name in st:
+        if getattr(a, "no_comp" if name == "compressor" else f"no_{name}", False):
+            st[name] = False
+    if getattr(a, "eq", None):
+        st["eq"] = True
+    return st
+
+
+def _rx_options(cfg, st, *, no_plugins: bool = False) -> dict:
+    return dict(use_deplosive=st["deplosive"], use_declick=st["declick"], use_denoise=st["denoise"],
+                plugins=None if no_plugins else cfg.get("plugins"),
+                rx_vst3_dirs=cfg.get("rx", {}).get("vst3_dirs", ()),
+                rx_vst3_files=cfg.get("rx", {}).get("vst3_files", ()))
+
+
+def _rx_error(exc: Exception, config_file: str | None) -> str:
+    setup = "im4x-chain setup-rx"
+    if config_file:
+        setup += f' --config "{config.config_path(config_file)}"'
+    return f"Ошибка проверки RX. {exc}\nНастройте RX в терминале: {setup}"
+
+
+def _check_rx(a: argparse.Namespace) -> int:
+    if a.write_config and sys.platform == "win32" and sys.stdout is sys.__stdout__:
+        sys.stdout.reconfigure(encoding="utf-8")  # REAPER reads the redirected output as UTF-8
+    try:
+        cfg, _ = config.load(a.config)
+        audio_chain.check_rx(**_rx_options(cfg, _stages(cfg, a)))
+        if a.write_config:
+            import tomlkit
+            Path(a.write_config).write_text(tomlkit.dumps(cfg), encoding="utf-8")
+    except (OSError, ValueError) as exc:
+        print(_rx_error(exc, a.config), file=sys.stdout if a.write_config else sys.stderr)
+        return 1
+    if a.write_config:
+        print(f"RX_OK {cfg.get('process', {}).get('jobs', 2)}")
+    else:
+        print("Проверка RX пройдена.")
+    return 0
+
+
+def _setup_rx(a: argparse.Namespace) -> int:
+    from im4x_chain import rx_setup
+
+    return rx_setup.run(a.config, a.vst3_dir, clear=a.clear, probe=a.probe)
+
+
 def _process(a: argparse.Namespace) -> int:
     cfg, cfg_file = config.load(a.config)
-    st = {**{s: True for s in config.STAGES}, **cfg.get("stages", {})}
-    for name, off in (("eq", a.no_eq), ("deplosive", a.no_deplosive), ("declick", a.no_declick),
-                      ("denoise", a.no_denoise), ("gate", a.no_gate), ("leveler", a.no_leveler),
-                      ("compressor", a.no_comp), ("loudness", a.no_loudness)):
-        if off:
-            st[name] = False
-    if a.eq:
-        st["eq"] = True
+    st = _stages(cfg, a)
     bands = [] if not st["eq"] else (a.eq or cfg.get("eq", {}).get("bands") or None)
     reduction = a.reduction if a.reduction is not None else cfg.get("denoise", {}).get("reduction_db")
     if cfg_file is not None and not a.json:
@@ -65,16 +110,19 @@ def _process(a: argparse.Namespace) -> int:
                           **_given(target=a.leveler_target, responsiveness=a.responsiveness,
                                    preserve=a.preserve, ess_db=a.ess)},
             loudness_opts={**cfg.get("loudness", {}), **_given(target=a.target, ceiling=a.ceiling)},
-            use_comp=st["compressor"], use_denoise=st["denoise"], denoise_reduction_db=reduction,
-            use_declick=st["declick"], use_deplosive=st["deplosive"], use_gate=st["gate"],
+            use_comp=st["compressor"], denoise_reduction_db=reduction, use_gate=st["gate"],
             comp_opts={**cfg.get("compressor", {}),
                        **_given(threshold=a.comp_threshold, ratio=a.comp_ratio, attack=a.comp_attack,
                                 release=a.comp_release, knee=a.comp_knee, makeup=a.comp_makeup)},
             gate_opts=cfg.get("gate"), deplosive_opts=cfg.get("deplosive"), declick_opts=cfg.get("declick"),
-            plugins=None if a.no_plugins else cfg.get("plugins"),
-            rx_vst3_dirs=cfg.get("rx", {}).get("vst3_dirs", ()),
+            **_rx_options(cfg, st, no_plugins=a.no_plugins), rx_checked=a.rx_checked,
             output_dir=a.output_dir, progress=progress if pf is not None else None,
             jobs=a.jobs if a.jobs is not None else cfg.get("process", {}).get("jobs", 2))
+    except rx_plugins.RxPreflightError as exc:
+        if isinstance(exc.__cause__, ValueError):  # retain argparse's exit status for invalid settings
+            raise ValueError(_rx_error(exc, a.config)) from exc
+        print(_rx_error(exc, a.config), file=sys.stderr)
+        return 1
     finally:
         if pf is not None:
             pf.close()
@@ -240,6 +288,7 @@ def main(argv: list[str] | None = None) -> int:
                     help="write machine-readable progress (JSON lines: begin/stage/done/error) here")
     pr.add_argument("--config", metavar="PATH", help="settings file (default: im4x-chain config --path)")
     pr.add_argument("--no-plugins", action="store_true", help="skip the extra RX plugins of the config")
+    pr.add_argument("--rx-checked", action="store_true", help=argparse.SUPPRESS)
     pr.add_argument("-j", "--jobs", type=int, metavar="N",
                     help="files processed at the same time (default 2; 1 = one after another)")
     pr.set_defaults(func=_process)
@@ -256,6 +305,20 @@ def main(argv: list[str] | None = None) -> int:
     pl.add_argument("--config", metavar="PATH", help="another settings file")
     pl.set_defaults(func=_plugins)
 
+    setup = sub.add_parser("setup-rx", help="select RX VST3 files and folders in the terminal")
+    setup.add_argument("--config", metavar="PATH", help="another settings file")
+    folders = setup.add_mutually_exclusive_group()
+    folders.add_argument("--vst3-dir", action="append", metavar="DIR",
+                         help="replace the saved VST3 folders; repeat for multiple folders")
+    folders.add_argument("--clear", action="store_true", help="clear the saved VST3 folders")
+    setup.add_argument("--probe", action="store_true", help="try loading all three built-in RX 12 modules")
+    setup.set_defaults(func=_setup_rx)
+
+    check = sub.add_parser("check-rx", help="check the RX modules enabled in the settings")
+    check.add_argument("--config", metavar="PATH", help="another settings file")
+    check.add_argument("--write-config", metavar="PATH", help=argparse.SUPPRESS)
+    check.set_defaults(func=_check_rx)
+
     ir = sub.add_parser("import-rx", help="take settings from an RX Module Chain preset into the config")
     ir.add_argument("preset", nargs="?", help="preset name from the RX folder or a path to .xml; none = list presets")
     ir.add_argument("--eq", action="store_true", help="also use the preset's EQ instead of the low cut matched to the voice")
@@ -271,6 +334,8 @@ def main(argv: list[str] | None = None) -> int:
     a = p.parse_args(argv)
     if a.cmd == "process" and a.eq and a.no_eq:
         p.error("--eq and --no-eq together")
+    if a.cmd == "process" and a.rx_checked and not a.config:
+        p.error("--rx-checked requires a config snapshot")
     try:
         return a.func(a)
     except ValueError as e:

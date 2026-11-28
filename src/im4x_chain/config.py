@@ -25,7 +25,7 @@ from typing import Any
 
 from im4x_chain.audio_chain import COMP_DEFAULTS, LEVELER_DEFAULTS, LOUDNESS_DEFAULTS
 from im4x_chain.gate import gate
-from im4x_chain.rx_plugins import chain_settings
+from im4x_chain.rx_plugins import BUILTIN_PLUGINS, chain_settings
 
 STAGES = ["eq", "deplosive", "declick", "denoise", "gate", "leveler", "compressor", "loudness"]
 PLACES = ["start"] + STAGES                  # where an extra plugin can go: [[plugins]] after = ...
@@ -39,7 +39,7 @@ _DECLICK = _RX["mouth_declick"]["settings"]
 # section -> key -> (type, default or None when the default is computed per file)
 SCHEMA: dict[str, dict[str, tuple[type, Any]]] = {
     "process": {"jobs": (int, 2)},
-    "rx": {"vst3_dirs": (list, [])},
+    "rx": {"vst3_dirs": (list, []), "vst3_files": (list, [])},
     "stages": {s: (bool, True) for s in STAGES},
     "eq": {"bands": (list, None)},
     "deplosive": {"sensitivity": (float, 5.0), "strength": (float, 5.0), "frequency_limit_hz": (float, None)},
@@ -101,6 +101,12 @@ def _check(section: str, key: str, value: Any) -> Any:
     if typ is list:
         if not (isinstance(value, list) and all(isinstance(v, str) for v in value)):
             raise ValueError(f"config: [{section}] {key} must be a list of strings")
+        if (section, key) == ("rx", "vst3_files"):
+            names = [Path(file).name.casefold() for file in value]
+            builtin_names = {name.casefold() for name in BUILTIN_PLUGINS}
+            if (len(set(names)) != len(names) or any(name not in builtin_names for name in names)
+                    or any(not Path(file).is_absolute() for file in value)):
+                raise ValueError("config: [rx] vst3_files requires one absolute VST3 path per built-in RX 12 module")
         return value
     if not isinstance(value, typ) or (typ is not bool and isinstance(value, bool)):
         raise ValueError(f"config: [{section}] {key} must be {typ.__name__}, got {value!r}")
@@ -136,11 +142,17 @@ def load(path: str | os.PathLike | None = None) -> tuple[dict[str, dict[str, Any
 
 def save_rx_vst3_dirs(path: Path, dirs: list[str]) -> None:
     """Update the RX search directories while preserving the rest of the TOML document."""
+    save_rx_paths(path, dirs=dirs)
+
+
+def save_rx_paths(path: Path, *, dirs: list[str] | None = None, files: list[str] | None = None) -> None:
+    """Update the selected RX folders and files in one atomic write."""
     import tempfile
 
     import tomlkit
 
-    _check("rx", "vst3_dirs", dirs)
+    changes = {key: _check("rx", key, value) for key, value in
+               (("vst3_dirs", dirs), ("vst3_files", files)) if value is not None}
     path = path.resolve()
     try:
         original = path.read_bytes().decode("utf-8")
@@ -150,9 +162,11 @@ def save_rx_vst3_dirs(path: Path, dirs: list[str]) -> None:
     rx = doc.setdefault("rx", tomlkit.table())
     if not isinstance(rx, dict):
         raise ValueError("config: rx must be a section [rx]")
-    if rx.get("vst3_dirs") == dirs:
+    if all(rx.get(key) == value for key, value in changes.items()):
         return
-    rx["vst3_dirs"] = dirs
+    for key, value in changes.items():
+        if rx.get(key) != value:
+            rx[key] = value
     updated = tomlkit.dumps(doc)
 
     path.parent.mkdir(parents=True, exist_ok=True)

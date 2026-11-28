@@ -108,7 +108,8 @@ def process_file(path: Path, use_leveler: bool = True, use_loudness: bool = True
                  gate_opts: dict[str, Any] | None = None, deplosive_opts: dict[str, float] | None = None,
                  declick_opts: dict[str, float] | None = None,
                  plugins: list[dict[str, Any]] | None = None,
-                 rx_vst3_dirs: rx_plugins.Vst3Dirs = ()) -> dict[str, Any]:
+                 rx_vst3_dirs: rx_plugins.Vst3Dirs = (),
+                 rx_vst3_files: rx_plugins.Vst3Files = ()) -> dict[str, Any]:
     """``eq_bands``: None = default EQ (low cut matched to the voice, 70-120 Hz, and an
     18 kHz low-pass), [] = no EQ. ``use_deplosive``: run De-plosive and keep it where needed.
     ``denoise_reduction_db``: None = the chain's Reduction (16 dB).
@@ -202,14 +203,16 @@ def process_file(path: Path, use_leveler: bool = True, use_loudness: bool = True
             entry["eq"]["voice"] = voice
     plugins_after("eq")
     if use_deplosive:
-        stage("deplosive", rx_plugins.deplosive, vst3_dirs=rx_vst3_dirs, **(deplosive_opts or {}))
+        stage("deplosive", rx_plugins.deplosive, vst3_dirs=rx_vst3_dirs, vst3_files=rx_vst3_files,
+              **(deplosive_opts or {}))
     plugins_after("deplosive")
     if use_declick:
-        stage("declick", rx_plugins.mouth_declick, vst3_dirs=rx_vst3_dirs, **(declick_opts or {}))
+        stage("declick", rx_plugins.mouth_declick, vst3_dirs=rx_vst3_dirs, vst3_files=rx_vst3_files,
+              **(declick_opts or {}))
     plugins_after("declick")
     if use_denoise:
         stage("denoise", rx_plugins.spectral_denoise, denoise_reduction_db,
-              eq_bands=applied_eq, vst3_dirs=rx_vst3_dirs)
+              eq_bands=applied_eq, vst3_dirs=rx_vst3_dirs, vst3_files=rx_vst3_files)
     plugins_after("denoise")
     if use_gate:
         stage("gate", gate, **(gate_opts or {}))
@@ -276,8 +279,18 @@ def _process_one(f: Path, opts: dict[str, Any], progress: Progress | None = None
         return {"ok": False, "file": str(f), "error": msg}
 
 
+def check_rx(*, use_deplosive: bool = True, use_declick: bool = True, use_denoise: bool = True,
+             plugins: list[dict[str, Any]] | None = None, rx_vst3_dirs: rx_plugins.Vst3Dirs = (),
+             rx_vst3_files: rx_plugins.Vst3Files = ()) -> None:
+    builtins = [name for enabled, name in ((use_deplosive, rx_plugins.DEPLOSIVE_PLUGIN),
+                                          (use_declick, rx_plugins.DECLICK_PLUGIN),
+                                          (use_denoise, rx_plugins.DENOISE_PLUGIN)) if enabled]
+    rx_plugins.check_required_plugins(builtins, plugins or [], rx_vst3_dirs, rx_vst3_files)
+
+
 def process_files(paths: list[str], output_dir: str | None = None, jobs: int = 1,
-                  progress: Progress | None = None, **opts: Any) -> dict[str, Any]:
+                  progress: Progress | None = None, *, rx_checked: bool = False,
+                  **opts: Any) -> dict[str, Any]:
     """Every file of ``paths`` (files or folders) through ``process_file``; ``opts`` are its
     settings (stages, their options, ``eq_bands``, ``plugins``) and go to it as they are.
 
@@ -285,7 +298,8 @@ def process_files(paths: list[str], output_dir: str | None = None, jobs: int = 1
     best (the RX plugins already spread one file over all cores; the rest of the chain is
     mostly one core): two 24-minute files take 34 s instead of 46. Results are identical
     and in the order of ``paths``. With ``progress`` files go one at a time, so the events
-    of one file are not mixed with another's."""
+    of one file are not mixed with another's. ``rx_checked`` is for REAPER workers using
+    a config snapshot already checked for the whole selection."""
     import inspect
     known = set(inspect.signature(process_file).parameters) - {"path", "output_dir", "progress"}
     unknown = set(opts) - known
@@ -294,11 +308,11 @@ def process_files(paths: list[str], output_dir: str | None = None, jobs: int = 1
     for b in opts.get("eq_bands") or []:           # fail fast on a typo, before touching files
         from im4x_chain.eq import parse_band
         parse_band(b)
-    for pl in opts.get("plugins") or []:           # unknown plugin or parameter: fail before any file
-        if pl.get("enabled", True):
-            rx_plugins.plugin_state(pl["name"], pl.get("settings"), vst3_dirs=opts.get("rx_vst3_dirs", ()))
     files = expand_paths(paths)
     _check_outputs(files, output_dir)
+    if files and not rx_checked:
+        check_rx(**{key: opts[key] for key in ("use_deplosive", "use_declick", "use_denoise",
+                                               "plugins", "rx_vst3_dirs", "rx_vst3_files") if key in opts})
     opts["output_dir"] = Path(output_dir) if output_dir else None
     workers = min(max(1, int(jobs)), len(files))
     if workers > 1 and progress is None:

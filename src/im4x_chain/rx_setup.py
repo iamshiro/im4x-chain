@@ -1,232 +1,243 @@
-"""Windows RX setup window. CLI integration calls run(config_file)."""
+"""Configure RX VST3 paths from the terminal."""
 
 from __future__ import annotations
 
-import argparse
-import multiprocessing
 import os
-import tkinter as tk
-from multiprocessing.connection import Connection
+import string
+import sys
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
 
 from im4x_chain import config, rx_plugins
 
-_MODULES = tuple(Path(name).stem for name in reversed(rx_plugins.BUILTIN_PLUGINS))
+
+def _directory(value: str) -> Path:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        value = value[1:-1]
+    path = Path(value).expanduser().absolute()
+    if not value or not path.is_dir():
+        raise ValueError(f"Папка VST3 не найдена: {value!r}")
+    return path
 
 
-def _diagnose(send: Connection, dirs: list[str], probe: bool) -> None:
-    with send:
+def _drive_roots() -> list[Path]:
+    if os.name != "nt":
+        return [Path("/")]
+    if hasattr(os, "listdrives"):
+        return [Path(drive) for drive in os.listdrives()]
+    # os.listdrives() was added in Python 3.12; Python 3.11 is still supported.
+    return [drive for letter in string.ascii_uppercase if (drive := Path(f"{letter}:/")).is_dir()]
+
+
+def _browse_directory(start_at: Path, *, plugin: str | None = None) -> Path | None:
+    current = start_at
+    page = 0
+    page_size = 12
+    module_names = {name.casefold() for name in rx_plugins.BUILTIN_PLUGINS}
+    while True:
+        print(f"\n{current if current is not None else 'Диски'}")
+        readable = True
+        matching_file = None
         try:
-            send.send((rx_plugins.diagnose_rx_plugins(dirs, probe=probe), None))
-        except Exception as exc:
-            send.send(([], str(exc)))
-
-
-class RxSetupWindow:
-    def __init__(self, root: tk.Tk, path: Path, dirs: list[str]) -> None:
-        self.root = root
-        self.path = path
-        self.process = None
-        self.receiver = None
-        self.rows = {}
-
-        root.title("Настройка iZotope RX")
-        root.geometry("880x420")
-        root.minsize(680, 390)
-        root.protocol("WM_DELETE_WINDOW", self.close)
-        root.bind("<Escape>", lambda _event: self.close())
-        root.columnconfigure(0, weight=1)
-        root.rowconfigure(0, weight=1)
-
-        content = ttk.Frame(root, padding=16)
-        content.grid(sticky="nsew")
-        content.columnconfigure(0, weight=1)
-        content.rowconfigure(0, weight=1)
-
-        folders = ttk.LabelFrame(content, text="Дополнительные папки VST3", padding=10)
-        folders.grid(sticky="nsew")
-        folders.columnconfigure(0, weight=1)
-        folders.rowconfigure(0, weight=1)
-        self.folders = tk.Listbox(folders, height=4, selectmode=tk.EXTENDED, exportselection=False)
-        self.folders.grid(row=0, column=0, rowspan=2, sticky="nsew")
-        for directory in dirs:
-            self.folders.insert(tk.END, directory)
-        vertical = ttk.Scrollbar(folders, command=self.folders.yview)
-        vertical.grid(row=0, column=1, rowspan=2, sticky="ns")
-        horizontal = ttk.Scrollbar(folders, orient=tk.HORIZONTAL, command=self.folders.xview)
-        horizontal.grid(row=2, column=0, sticky="ew")
-        self.folders.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
-
-        self.add_button = ttk.Button(folders, text="Добавить папку…", command=self.add_folder)
-        self.add_button.grid(row=0, column=2, padx=(10, 0), sticky="new")
-        self.remove_button = ttk.Button(folders, text="Удалить выбранные", command=self.remove_folders)
-        self.remove_button.grid(row=1, column=2, padx=(10, 0), sticky="sew")
-        self.folders.bind("<<ListboxSelect>>", lambda _event: self._controls())
-        self.folders.bind("<Delete>", lambda _event: self.remove_folders())
-        self.folders.bind("<Insert>", lambda _event: self.add_folder())
-
-        override = os.environ.get("IZOTOPE_RX_VST3_DIR")
-        order = ("Сначала проверяется IZOTOPE_RX_VST3_DIR. Затем папки по списку и стандартные папки VST3."
-                 if override else "Папки проверяются сверху вниз, затем проверяются стандартные папки VST3.")
-        ttk.Label(content, text=order).grid(sticky="w", pady=(6, 0))
-        if override:
-            self._read_only(content, tk.StringVar(root, override)).grid(sticky="ew", pady=(2, 0))
-
-        modules = ttk.LabelFrame(content, text="Модули RX 12", padding=10)
-        modules.grid(sticky="ew", pady=(12, 0))
-        modules.columnconfigure(2, weight=1)
-        for col, heading in enumerate(("Модуль", "Результат", "Полный путь")):
-            ttk.Label(modules, text=heading).grid(row=0, column=col, sticky="w", padx=(0, 12))
-        for row, name in enumerate(_MODULES, start=1):
-            path_text = tk.StringVar(root)
-            status = tk.StringVar(root, "Ожидает поиска")
-            ttk.Label(modules, text=name.removeprefix("RX 12 ")).grid(row=row, column=0, sticky="w", padx=(0, 12))
-            ttk.Label(modules, textvariable=status, width=22).grid(row=row, column=1, sticky="w")
-            self._read_only(modules, path_text).grid(row=row, column=2, sticky="ew", pady=2)
-            self.rows[name] = (path_text, status)
-
-        actions = ttk.Frame(content)
-        actions.grid(sticky="ew", pady=(12, 0))
-        actions.columnconfigure(0, weight=1)
-        self.progress = ttk.Progressbar(actions, mode="indeterminate", length=90)
-        self.progress.grid(row=0, column=0, sticky="w")
-        self.progress.grid_remove()
-        self.probe_button = ttk.Button(actions, text="Проверить загрузку", command=lambda: self.check(probe=True))
-        self.probe_button.grid(row=0, column=1, padx=(0, 8))
-        self.save_button = ttk.Button(actions, text="Сохранить", command=self.save)
-        self.save_button.grid(row=0, column=2, padx=(0, 8))
-        ttk.Button(actions, text="Закрыть", command=self.close).grid(row=0, column=3)
-        self.message = tk.StringVar(root)
-        ttk.Label(content, textvariable=self.message, wraplength=640).grid(sticky="w", pady=(8, 0))
-        self._controls()
-        self.add_button.focus_set()
-        root.after_idle(self.check)
-
-    @staticmethod
-    def _read_only(parent, variable):
-        return ttk.Entry(parent, textvariable=variable, state="readonly")
-
-    def _controls(self) -> None:
-        busy = self.process is not None
-        for button in (self.add_button, self.probe_button, self.save_button):
-            button.state(["disabled" if busy else "!disabled"])
-        self.remove_button.state(["!disabled" if self.folders.curselection() and not busy else "disabled"])
-
-    def add_folder(self) -> None:
-        if self.process is not None:
-            return
-        chosen = filedialog.askdirectory(parent=self.root, title="Выберите папку VST3", mustexist=True)
-        if chosen and Path(chosen) not in map(Path, self.folders.get(0, tk.END)):
-            self.folders.insert(tk.END, str(Path(chosen)))
-            self.check()
-
-    def remove_folders(self) -> None:
-        if self.process is not None or not self.folders.curselection():
-            return
-        for index in reversed(self.folders.curselection()):
-            self.folders.delete(index)
-        self.check()
-
-    def check(self, probe: bool = False) -> None:
-        if self.process is not None:
-            return
-        ctx = multiprocessing.get_context("spawn")
-        receiver, sender = ctx.Pipe(duplex=False)
-        process = ctx.Process(target=_diagnose, args=(sender, list(self.folders.get(0, tk.END)), probe), daemon=True)
-        try:
-            process.start()
+            if current is None:
+                folders = _drive_roots()
+            else:
+                children = list(current.iterdir())
+                folders = sorted((p for p in children if p.suffix.lower() != ".vst3" and p.is_dir()),
+                                 key=lambda p: p.name.casefold())
+                if plugin is None:
+                    modules = sorted(p.stem for p in children if p.name.casefold() in module_names)
+                    if modules:
+                        print("В этой папке: " + ", ".join(modules))
+                else:
+                    matching_file = next((p for p in children if p.name.casefold() == plugin.casefold()
+                                          and (p.is_file() or p.is_dir())), None)
+                    if matching_file is None:
+                        print(f"В этой папке нет файла {plugin}")
         except OSError as exc:
-            receiver.close()
-            self.message.set(f"Не удалось запустить проверку. {exc}")
-            return
-        finally:
-            sender.close()
-        self.process, self.receiver = process, receiver
-        self._controls()
-        self.progress.grid()
-        self.progress.start(15)
-        self.message.set("Загрузка модулей RX…" if probe else "Поиск модулей RX…")
-        for path, status in self.rows.values():
-            path.set("")
-            status.set("Проверяется…")
-        self.root.after(60, self._poll)
+            print(f"Не удалось открыть папку: {exc}", file=sys.stderr)
+            folders = []
+            readable = False
 
-    def _poll(self) -> None:
-        if self.receiver.poll():
-            try:
-                results, error = self.receiver.recv()
-            except EOFError:
-                results, error = [], "Процесс проверки завершился без результата."
-        elif self.process.is_alive():
-            self.root.after(60, self._poll)
-            return
+        page = min(page, max(0, (len(folders) - 1) // page_size))
+        start = page * page_size
+        entries = folders[start:start + page_size]
+        for number, folder in enumerate(entries, 1):
+            print(f"  {number:2}. {folder if current is None else folder.name}")
+        if readable and not folders:
+            print("  (вложенных папок нет)")
+        if len(folders) > page_size:
+            print(f"Папки {start + 1}–{start + len(entries)} из {len(folders)}. n — дальше, p — назад.")
+        if matching_file is not None:
+            print(f"   0. Выбрать {matching_file.name}")
+        elif current is not None and readable and plugin is None:
+            print("   0. Добавить эту папку VST3")
+        answer = input("Номер — выбрать | u — вверх | d — диски | q — назад: ").strip().lower()
+        if answer == "q":
+            return None
+        if answer == "0" and matching_file is not None:
+            return matching_file
+        if answer == "0" and current is not None and readable and plugin is None:
+            return current
+        if answer == "d":
+            current, page = None, 0
+        elif answer == "u" and current is not None:
+            current, page = (current.parent if current.parent != current else None), 0
+        elif answer == "n" and start + page_size < len(folders):
+            page += 1
+        elif answer == "p" and page:
+            page -= 1
+        elif answer.isdecimal() and 1 <= int(answer) <= len(entries):
+            current, page = entries[int(answer) - 1], 0
         else:
-            results, error = [], "Процесс проверки завершился без результата."
-        self._stop_worker(finished=True)
-        self.progress.stop()
-        self.progress.grid_remove()
-        self._controls()
-        if error:
-            for _, status in self.rows.values():
-                status.set("Проверку прервало")
-            self.message.set(error)
-            return
+            print("Введите номер из списка или команду навигации.", file=sys.stderr)
 
-        failed = []
-        for result in results:
-            path, status = self.rows[result["name"]]
-            path.set(result["path"] or "")
-            label = {"not_found": "Не найден", "found": "Найден", "loaded": "Загружен"}[result["status"]]
-            if result["status"] == "found" and result["error"]:
-                label = "Ошибка загрузки"
-                failed.append(f"{result['name']} — {result['error']}")
-            status.set(label)
-        self.message.set("\n".join(failed) or "Проверка завершена.")
 
-    def save(self) -> None:
-        if self.process is not None:
-            return
-        try:
-            config.save_rx_vst3_dirs(self.path, list(self.folders.get(0, tk.END)))
-        except (OSError, ValueError) as exc:
-            messagebox.showerror("Не удалось сохранить настройки RX", str(exc), parent=self.root)
+def _show_modules(dirs: list[str], *, probe: bool, files: list[str]) -> bool:
+    if probe:
+        print("\nПроверяем загрузку модулей RX 12…", flush=True)
+    results = rx_plugins.diagnose_rx_plugins(dirs, probe=probe, vst3_files=files)
+    manual = {Path(file).stem.casefold(): file for file in files}
+    print("\nВстроенные модули RX 12")
+    for module in reversed(results):
+        status = {"not_found": "Не найден", "found": "Найден", "loaded": "Загружен"}[module["status"]]
+        if module["status"] == "found" and module["error"]:
+            status = "Ошибка загрузки"
+        picked = manual.get(module["name"].casefold())
+        print(f"  {module['name']}: {status}" + (" (ручной выбор)" if picked else ""))
+        if module["path"] or picked:
+            print(f"    {module['path'] or picked}")
+            if module["error"] and module["path"]:
+                print(f"    {module['error']}")
+    expected = "loaded" if probe else "found"
+    return all(module["status"] == expected for module in results)
+
+
+def _choose_plugin(dirs: list[str], manual: dict[str, str], start_at: Path) -> Path | None:
+    modules = tuple(reversed(rx_plugins.BUILTIN_PLUGINS))
+    print("\nКакой плагин настроить?")
+    for index, filename in enumerate(modules, 1):
+        selected = manual.get(filename.casefold(), "автоматический поиск")
+        print(f"  {index}. {Path(filename).stem} — {selected}")
+    number = input("Номер модуля | Enter — назад: ").strip()
+    if not number:
+        return None
+    if not number.isdecimal() or not 1 <= int(number) <= len(modules):
+        print("Введите номер нужного модуля.", file=sys.stderr)
+        return None
+
+    filename = modules[int(number) - 1]
+    options = rx_plugins.builtin_plugin_candidates(filename, dirs)
+    print(f"\nВыбери файл {filename}")
+    for index, path in enumerate(options, 1):
+        print(f"  {index}. {path}")
+    print("  0. Автоматический поиск")
+    print("  b. Найти файл в другой папке")
+    answer = input("Номер файла | b — открыть список папок | Enter — назад: ").strip().lower()
+    if not answer:
+        return None
+    if answer == "0":
+        manual.pop(filename.casefold(), None)
+        print(f"{Path(filename).stem}: автоматический поиск")
+        return None
+    if answer == "b":
+        path = _browse_directory(start_at, plugin=filename)
+    elif answer.isdecimal() and 1 <= int(answer) <= len(options):
+        path = options[int(answer) - 1]
+    else:
+        print("Введите номер файла из списка.", file=sys.stderr)
+        return None
+    if path is not None:
+        manual[filename.casefold()] = str(path)
+        print(f"Выбран файл: {path}")
+    return path
+
+
+def _configure(saved: list[str], files: list[str]) -> tuple[list[str], list[str]] | None:
+    selected = saved.copy()
+    manual = {Path(file).name.casefold(): file for file in files}
+    start_at = Path.cwd()
+    ready = _show_modules(selected, probe=False, files=files)
+    if ready:
+        print("\nВсе три модуля найдены. Нажмите Enter или выберите другой файл через пункт 1.")
+    else:
+        print("\nВыберите файл нужного модуля через пункт 1 или добавьте папку через пункт 2.")
+    while True:
+        if selected:
+            print("\nДополнительные папки VST3")
+            for number, folder in enumerate(selected, 1):
+                print(f"  {number}. {folder}")
+        print("\n  1. Выбрать файл плагина")
+        print("  2. Добавить папку VST3")
+        print("  3. Проверить загрузку модулей")
+        if selected:
+            print("  4. Убрать папку из списка")
+        answer = input("Номер пункта | Enter — сохранить и выйти | q — отменить: ").strip().lower()
+        if not answer:
+            return selected, list(manual.values())
+        if answer == "q":
+            return None
+        if answer == "1":
+            path = _choose_plugin(selected, manual, start_at)
+            if path is not None:
+                start_at = path.parent
+            _show_modules(selected, probe=False, files=list(manual.values()))
+        elif answer == "2":
+            folder = _browse_directory(start_at)
+            if folder is not None:
+                start_at = folder.parent
+                if folder in map(Path, selected):
+                    print("Эта папка уже в списке.")
+                else:
+                    selected.append(str(folder))
+                    print(f"\nДобавлена папка: {folder}")
+                    _show_modules(selected, probe=False, files=list(manual.values()))
+        elif answer == "3":
+            _show_modules(selected, probe=True, files=list(manual.values()))
+        elif answer == "4" and selected:
+            number = input("Номер папки из списка или Enter — назад: ").strip()
+            if number.isdecimal() and 1 <= int(number) <= len(selected):
+                print(f"\nУбрана папка: {selected.pop(int(number) - 1)}")
+                _show_modules(selected, probe=False, files=list(manual.values()))
+            elif number:
+                print("Такого номера папки нет.", file=sys.stderr)
         else:
-            self.message.set(f"Список папок сохранён в {self.path}")
-
-    def _stop_worker(self, *, finished: bool = False) -> None:
-        if self.process is not None:
-            self.receiver.close()
-            self.process.join(timeout=0.05 if finished else 0)
-            if self.process.is_alive():
-                self.process.terminate()
-                self.process.join()
-            self.process.close()
-            self.process = self.receiver = None
-
-    def close(self) -> None:
-        self._stop_worker()
-        self.root.destroy()
+            print("Введите номер пункта меню.", file=sys.stderr)
 
 
-def run(config_file: str | os.PathLike[str] | None = None) -> int:
-    """Open the RX setup window using the normal config path or an explicit file."""
+def run(config_file: str | None, dirs: list[str] | None, *, clear: bool, probe: bool) -> int:
     path = config.config_path(config_file)
+    interactive = dirs is None and not clear and not probe and sys.stdin.isatty()
     try:
         settings, _ = config.load(path) if path.exists() else ({}, None)
-        root = tk.Tk()
-    except (OSError, ValueError, tk.TclError) as exc:
-        raise ValueError(f"Не удалось открыть окно настройки RX. {exc}") from exc
-    RxSetupWindow(root, path, settings.get("rx", {}).get("vst3_dirs", []))
-    root.mainloop()
-    return 0
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Окно настройки iZotope RX")
-    parser.add_argument("--config", metavar="PATH", help="путь к config.toml")
-    args = parser.parse_args()
-    try:
-        raise SystemExit(run(args.config))
-    except ValueError as exc:
-        parser.error(str(exc))
+        saved = settings.get("rx", {}).get("vst3_dirs", [])
+        files = settings.get("rx", {}).get("vst3_files", [])
+        replacement = [] if clear else None
+        picked = None
+        if dirs is not None:
+            replacement = [str(_directory(folder)) for folder in dirs]
+        elif interactive:
+            changes = _configure(saved, files)
+            if changes is not None:
+                selected, chosen = changes
+                replacement = selected if selected != saved else None
+                picked = chosen if chosen != files else None
+        if replacement is not None or picked is not None:
+            if replacement is not None:
+                saved = list(dict.fromkeys(replacement))
+            config.save_rx_paths(path, dirs=saved if replacement is not None else None, files=picked)
+            print(f"Настройки RX сохранены в {path}")
+        if interactive:
+            return 0
+        print("Порядок поиска VST3:")
+        for folder in rx_plugins.vst3_search_dirs(saved):
+            print(f"  {folder}")
+        ready = _show_modules(saved, probe=probe, files=files)
+        return int(probe and not ready)
+    except OSError as exc:
+        raise ValueError(f"Не удалось прочитать или сохранить настройки RX: {exc}") from exc
+    except EOFError:
+        return 0
+    except KeyboardInterrupt:
+        print("\nНастройка RX прервана.", file=sys.stderr)
+        return 130

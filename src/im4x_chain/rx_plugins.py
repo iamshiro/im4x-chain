@@ -53,6 +53,7 @@ DECLICK_PLUGIN = "RX 12 Mouth De-click.vst3"
 DEPLOSIVE_PLUGIN = "RX 12 De-plosive.vst3"
 BUILTIN_PLUGINS = (DENOISE_PLUGIN, DECLICK_PLUGIN, DEPLOSIVE_PLUGIN)
 Vst3Dirs = Sequence[str | os.PathLike[str]]
+Vst3Files = Sequence[str | os.PathLike[str]]
 
 PLOSIVE_CUT_DB = 10.0               # a plosive = the plugin cuts the lows (< 250 Hz) by more than this
 PLOSIVES_PER_HOUR = 20.0            # De-plosive is kept only from this many plosives per hour (>= 3)
@@ -186,8 +187,21 @@ def _missing(name: str, checked: list[str]) -> str:
     return f"RX plugin {name!r} not found (checked: {', '.join(checked)})"
 
 
-def _require_exact(name: str, vst3_dirs: Vst3Dirs = ()) -> Path:
-    path, checked = _find_exact(name, vst3_search_dirs(vst3_dirs))
+def builtin_plugin_candidates(name: str, vst3_dirs: Vst3Dirs = ()) -> list[Path]:
+    """Find all copies of the exact module in search order for interactive selection."""
+    return list(dict.fromkeys(path for root in vst3_search_dirs(vst3_dirs) for path in _vst3_entries(root)
+                              if path.name.casefold() == name.casefold()))
+
+
+def _find_builtin(name: str, roots: Sequence[Path], files: Vst3Files) -> tuple[Path | None, list[str]]:
+    for file in map(Path, files):
+        if file.name.casefold() == name.casefold():
+            return (file if file.is_file() or file.is_dir() else None), [str(file)]
+    return _find_exact(name, roots)
+
+
+def _require_exact(name: str, vst3_dirs: Vst3Dirs = (), vst3_files: Vst3Files = ()) -> Path:
+    path, checked = _find_builtin(name, vst3_search_dirs(vst3_dirs), vst3_files)
     if path is None:
         raise FileNotFoundError(_missing(name, checked))
     return path
@@ -199,7 +213,8 @@ def _load(plugin: str | Path):
     return load_plugin(str(path))
 
 
-def diagnose_rx_plugins(vst3_dirs: Vst3Dirs = (), *, probe: bool = False) -> list[RxPluginDiagnostic]:
+def diagnose_rx_plugins(vst3_dirs: Vst3Dirs = (), *, probe: bool = False,
+                        vst3_files: Vst3Files = ()) -> list[RxPluginDiagnostic]:
     """Report each built-in RX 12 module and the absolute roots tried up to its match.
 
     With probe=True, load each chosen path once. A load failure keeps status "found"
@@ -208,7 +223,7 @@ def diagnose_rx_plugins(vst3_dirs: Vst3Dirs = (), *, probe: bool = False) -> lis
     roots = vst3_search_dirs(vst3_dirs)
     results: list[RxPluginDiagnostic] = []
     for filename in BUILTIN_PLUGINS:
-        path, checked = _find_exact(filename, roots)
+        path, checked = _find_builtin(filename, roots, vst3_files)
         result: RxPluginDiagnostic = {
             "name": Path(filename).stem, "path": str(path) if path else None, "checked_dirs": checked,
             "status": "found" if path else "not_found",
@@ -500,7 +515,7 @@ def _render(plugin: str | Path, raw: bytes, x: np.ndarray, sr: int, workers: int
 
 def spectral_denoise(x: np.ndarray, sr: int, reduction_db: float | None = None,
                      attempts: int = 3, eq_bands: list[str] | None = None,
-                     *, vst3_dirs: Vst3Dirs = ()) -> tuple[np.ndarray, dict[str, Any]]:
+                     *, vst3_dirs: Vst3Dirs = (), vst3_files: Vst3Files = ()) -> tuple[np.ndarray, dict[str, Any]]:
     """Learn a noise profile from ``x`` itself, tune the curve, render. Returns (audio, info).
 
     ``eq_bands``: the EQ already applied to ``x``. The plugin gets the profile of ``x`` as it is,
@@ -517,7 +532,7 @@ def spectral_denoise(x: np.ndarray, sr: int, reduction_db: float | None = None,
                 return x.copy(), {"applied": False, "skipped": f"no noise to learn from ({e})"}
             tries.append({"error": str(e)})
             break
-        plugin_path = plugin_path or _require_exact(DENOISE_PLUGIN, vst3_dirs)
+        plugin_path = plugin_path or _require_exact(DENOISE_PLUGIN, vst3_dirs, vst3_files)
         raw, rep = tune_denoise(noise, sr, reduction_db, eq_bands=eq_bands, plugin_path=plugin_path)
         tries.append({"raw": raw, "noise": used, "noise_seconds": round(len(_flat(noise)) / sr, 2), **rep})
         if rep["passed"]:
@@ -532,9 +547,9 @@ def spectral_denoise(x: np.ndarray, sr: int, reduction_db: float | None = None,
 
 def mouth_declick(x: np.ndarray, sr: int, sensitivity: float | None = None,
                   frequency_skew: float | None = None, click_widening: float | None = None,
-                  *, vst3_dirs: Vst3Dirs = ()
+                  *, vst3_dirs: Vst3Dirs = (), vst3_files: Vst3Files = ()
                   ) -> tuple[np.ndarray, dict[str, Any]]:
-    path = _require_exact(DECLICK_PLUGIN, vst3_dirs)
+    path = _require_exact(DECLICK_PLUGIN, vst3_dirs, vst3_files)
     ctx, j = _unpack(_default_state(path))
     el = _elements(j)["MouthDeclick"]["Value"]
     vals = dict(chain_settings()["mouth_declick"]["settings"])
@@ -549,7 +564,7 @@ def mouth_declick(x: np.ndarray, sr: int, sensitivity: float | None = None,
 
 def deplosive(x: np.ndarray, sr: int, sensitivity: float = 5.0, strength: float = 5.0,
               frequency_limit_hz: float | None = None, force: bool = False,
-              *, vst3_dirs: Vst3Dirs = ()) -> tuple[np.ndarray, dict[str, Any]]:
+              *, vst3_dirs: Vst3Dirs = (), vst3_files: Vst3Files = ()) -> tuple[np.ndarray, dict[str, Any]]:
     """De-plosive where the recording has plosives. Returns (audio, info); ``info["applied"]``
     says whether the plugin's output was kept (``force`` keeps it always).
 
@@ -565,7 +580,7 @@ def deplosive(x: np.ndarray, sr: int, sensitivity: float = 5.0, strength: float 
                               float(np.clip(round(0.8 * pitch["f0_p5_hz"] / 5) * 5, 60.0, 200.0)))
     # the settings go into the state blob itself: parameters set through pedalboard do not
     # reach ``raw_state``, which is what the render workers load
-    path = _require_exact(DEPLOSIVE_PLUGIN, vst3_dirs)
+    path = _require_exact(DEPLOSIVE_PLUGIN, vst3_dirs, vst3_files)
     ctx, j = _unpack(_default_state(path))
     el = _elements(j)["DePlosive"]["Value"]
     for k, v in (("Sensitivity", sensitivity), ("Strength", strength), ("Upper Repair Frequency", frequency_limit_hz)):
@@ -698,6 +713,28 @@ def plugin_state(name: str, settings: dict[str, Any] | None = None,
     {"Module.Parameter": value} when two modules have the same parameter name.
     Returns (state, the settings as applied {"Module.Parameter": value})."""
     return _plugin_state(plugin_path(name, vst3_dirs), name, settings)
+
+
+class RxPreflightError(ValueError):
+    """A required RX module could not be resolved, loaded or configured."""
+
+
+def check_required_plugins(builtins: Sequence[str], plugins: Sequence[dict[str, Any]],
+                           vst3_dirs: Vst3Dirs = (), vst3_files: Vst3Files = ()) -> None:
+    required = [(name, None) for name in builtins]
+    required += [(pl["name"], pl) for pl in plugins if pl.get("enabled", True)]
+    for name, extra in required:
+        path = None
+        try:
+            if extra is None:
+                path = _require_exact(name, vst3_dirs, vst3_files)
+                _default_state(path)
+            else:
+                path = plugin_path(name, vst3_dirs)
+                _plugin_state(path, name, extra.get("settings"))
+        except Exception as exc:
+            location = f" ({path})" if path is not None else ""
+            raise RxPreflightError(f"{name}{location}: {exc}") from exc
 
 
 def _plugin_state(path: Path, name: str, settings: dict[str, Any] | None) -> tuple[bytes, dict[str, Any]]:

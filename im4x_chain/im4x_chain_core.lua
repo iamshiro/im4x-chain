@@ -317,12 +317,12 @@ local function launch_windows(job, w, cli, args)
     "-WindowStyle Hidden -File " .. winq(script), -2)     -- -2: do not wait
 end
 
-local function start_job(job, cli, n, with_progress)
+local function start_job(job, cli, n, with_progress, config_file)
   local w = join(work_root, tostring(n))
   mkdir(w)
   job.progress_file, job.log, job.exit_file, job.pid_file = join(w, "progress.jsonl"), join(w, "log.txt"),
     join(w, "exit"), join(w, "pid")
-  local args = { "process", job.path }
+  local args = { "process", job.path, "--config", config_file, "--rx-checked" }
   if MODE == "take" then
     job.stage_dir = join(dirname(job.path), ".im4x-" .. basename(work_root) .. "-" .. n)
     args[#args + 1], args[#args + 2] = "-o", job.stage_dir
@@ -401,17 +401,26 @@ local function job_fraction(job, now)
   return math.min(0.95, math.max(0, now - job.started) / job.expected)   -- no stage events (yet)
 end
 
--- how many files to process at once: [process] jobs from the CLI's settings (default 2)
-local function cli_jobs(cli)
-  local out
+-- Check the selection once and use the checked settings for every file process.
+local function check_rx(cli, config_file)
+  local code, out
   if IS_WIN then
-    out = select(2, run_wait(winq(cli) .. " config", 30000))
+    code, out = run_wait(winq(cli) .. " check-rx --write-config " .. winq(config_file), 60000)
   else
-    local h = io.popen(shq(cli) .. " config 2>/dev/null")
-    if h then out = h:read("a") h:close() end
+    local h = io.popen('export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ' ..
+      shq(cli) .. " check-rx --write-config " .. shq(config_file) .. " 2>&1")
+    if h then
+      out = h:read("a")
+      local ok, _, status = h:close()
+      code = ok and 0 or status
+    end
   end
-  local n = tonumber(tostring(out or ""):match("%[process%]%s*jobs = (%d+)"))
-  return math.max(1, math.min(n or 2, 4))
+  out = (out or ""):gsub("%s+$", "")
+  local n = code == 0 and tonumber(out:match("RX_OK (%d+)$"))
+  if n and exists(config_file) then return math.max(1, math.min(n, 4)) end
+  if out:find("im4x-chain setup-rx", 1, true) then return nil, out end
+  return nil, "Не удалось выполнить проверку RX. Обновите CLI и скрипты REAPER через установщик.\n" ..
+    "Настройте RX в терминале: im4x-chain setup-rx" .. (out ~= "" and "\n\n" .. out or "")
 end
 
 ---------------------------------------------------------------------------- finishing a job
@@ -540,9 +549,16 @@ local function main()
   end
 
   new_workdir()
+  local config_file = join(work_root, "config.toml")
+  local checked_jobs, check_error = check_rx(cli, config_file)
+  if not checked_jobs then
+    rmtree(work_root)
+    msg(check_error)
+    return
+  end
   local total_len = 0
   for _, j in ipairs(jobs) do total_len = total_len + math.max(1, j.length) end
-  local slots = math.min(cli_jobs(cli), #jobs)
+  local slots = math.min(checked_jobs, #jobs)
 
   local started, done_len, t0 = 0, 0, reaper.time_precise()
   local running = {}                       -- jobs in progress, at most `slots`
@@ -555,7 +571,7 @@ local function main()
       local job = jobs[started]
       job.number = started
       if MODE == "overwrite" then set_offline(items_of(all_takes_of(job.path)), true) end
-      start_job(job, cli, started, with_progress)
+      start_job(job, cli, started, with_progress, config_file)
       running[#running + 1] = job
     end
   end
