@@ -1,9 +1,9 @@
 """RX 12 plugins run as VST3 without the RX app: the chain's De-noise, Mouth De-click and
 De-plosive, and any other RX plugin put into the chain from the config (``rx_plugin``).
 
-The plugins ship with RX 12 (``/Library/Audio/Plug-Ins/VST3/RX 12 *.vst3`` on macOS,
-``C:\\Program Files\\Common Files\\VST3`` on Windows; ``IZOTOPE_RX_VST3_DIR`` overrides) and are hosted
-with ``pedalboard``. Settings come from the user's Module Chain (``data/rx_chain_plugins.json``):
+The plugins ship with RX 12 and are hosted with pedalboard. Search starts with
+IZOTOPE_RX_VST3_DIR, then the configured [rx].vst3_dirs, then standard VST3 directories.
+Settings come from the user's Module Chain (``data/rx_chain_plugins.json``):
 
 * **Spectral De-noise** — the module's parameters (Reduction 16, algorithm, ...), plus:
   - *Learn*: the noise profile is computed here and written into the plugin's "Extra Bytes"
@@ -36,10 +36,11 @@ import re
 import struct
 import zlib
 import multiprocessing
+from collections.abc import Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, TypedDict
 
 import numpy as np
 
@@ -47,10 +48,12 @@ from im4x_chain import noise_finder
 
 _VST3_DEFAULT = (r"C:\Program Files\Common Files\VST3" if os.name == "nt"
                  else "/Library/Audio/Plug-Ins/VST3")
-VST3_DIR = Path(os.environ.get("IZOTOPE_RX_VST3_DIR", _VST3_DEFAULT))
 DENOISE_PLUGIN = "RX 12 Spectral De-noise.vst3"
 DECLICK_PLUGIN = "RX 12 Mouth De-click.vst3"
 DEPLOSIVE_PLUGIN = "RX 12 De-plosive.vst3"
+BUILTIN_PLUGINS = (DENOISE_PLUGIN, DECLICK_PLUGIN, DEPLOSIVE_PLUGIN)
+Vst3Dirs = Sequence[str | os.PathLike[str]]
+
 PLOSIVE_CUT_DB = 10.0               # a plosive = the plugin cuts the lows (< 250 Hz) by more than this
 PLOSIVES_PER_HOUR = 20.0            # De-plosive is kept only from this many plosives per hour (>= 3)
 
@@ -121,17 +124,115 @@ def chain_settings() -> dict[str, Any]:
     return json.loads((Path(__file__).parent / "data" / "rx_chain_plugins.json").read_text())
 
 
-def _load(name: str):
-    from pedalboard import load_plugin   # heavy import, only when the stage runs
-    path = VST3_DIR / name
-    if not path.exists():
-        raise FileNotFoundError(f"RX plugin not found: {path} (set IZOTOPE_RX_VST3_DIR)")
+class RxPluginDiagnostic(TypedDict):
+    name: str
+    path: str | None
+    checked_dirs: list[str]
+    status: Literal["not_found", "found", "loaded"]
+    error: str | None
+
+
+def _system_vst3_dirs() -> tuple[Path, ...]:
+    if os.name == "nt":
+        common = Path(os.environ.get("CommonProgramFiles") or Path(_VST3_DEFAULT).parent)
+        local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        return common / "VST3", local / "Programs" / "Common" / "VST3"
+    return (Path(_VST3_DEFAULT),)
+
+
+def vst3_search_dirs(vst3_dirs: Vst3Dirs = ()) -> tuple[Path, ...]:
+    """Absolute search roots in priority order, with duplicates removed."""
+    override = os.environ.get("IZOTOPE_RX_VST3_DIR")
+    roots = ([override] if override else []) + list(vst3_dirs) + list(_system_vst3_dirs())
+    return tuple(dict.fromkeys(Path(os.path.abspath(Path(root).expanduser())) for root in roots))
+
+
+def _vst3_entries(root: Path) -> Iterator[Path]:
+    """Walk a VST3 root in deterministic order and treat bundles as leaf entries."""
+    if root.suffix.lower() == ".vst3":
+        return
+    visited = set()
+    for folder, dirs, files in os.walk(root):
+        parent = Path(folder)
+        try:
+            canonical = parent.resolve()
+        except (OSError, RuntimeError):
+            dirs.clear()
+            continue
+        if canonical in visited:
+            dirs.clear()
+            continue
+        visited.add(canonical)
+        bundles = [d for d in dirs if d.lower().endswith(".vst3")]
+        dirs[:] = sorted((d for d in dirs if d not in bundles), key=lambda d: (d.casefold(), d))
+        for name in sorted(files + bundles, key=lambda n: (n.casefold(), n)):
+            if name.lower().endswith(".vst3"):
+                path = parent / name
+                if path.is_file() or path.is_dir():
+                    yield path
+
+
+def _find_exact(name: str, roots: Sequence[Path]) -> tuple[Path | None, list[str]]:
+    checked = []
+    for root in roots:
+        checked.append(str(root))
+        for path in _vst3_entries(root):
+            if path.name.casefold() == name.casefold():
+                return path, checked
+    return None, checked
+
+
+def _missing(name: str, checked: list[str]) -> str:
+    return f"RX plugin {name!r} not found (checked: {', '.join(checked)})"
+
+
+def _require_exact(name: str, vst3_dirs: Vst3Dirs = ()) -> Path:
+    path, checked = _find_exact(name, vst3_search_dirs(vst3_dirs))
+    if path is None:
+        raise FileNotFoundError(_missing(name, checked))
+    return path
+
+
+def _load(plugin: str | Path):
+    path = _require_exact(plugin) if isinstance(plugin, str) else plugin
+    from pedalboard import load_plugin
     return load_plugin(str(path))
 
 
+def diagnose_rx_plugins(vst3_dirs: Vst3Dirs = (), *, probe: bool = False) -> list[RxPluginDiagnostic]:
+    """Report each built-in RX 12 module and the absolute roots tried up to its match.
+
+    With probe=True, load each chosen path once. A load failure keeps status "found"
+    and sets error to the exception message.
+    """
+    roots = vst3_search_dirs(vst3_dirs)
+    results: list[RxPluginDiagnostic] = []
+    for filename in BUILTIN_PLUGINS:
+        path, checked = _find_exact(filename, roots)
+        result: RxPluginDiagnostic = {
+            "name": Path(filename).stem, "path": str(path) if path else None, "checked_dirs": checked,
+            "status": "found" if path else "not_found",
+            "error": None if path else _missing(filename, checked),
+        }
+        if path is not None and probe:
+            try:
+                _load(path)
+            except Exception as exc:
+                result["error"] = f"{type(exc).__name__}: {exc}"
+            else:
+                result["status"] = "loaded"
+        results.append(result)
+    return results
+
+
+def _default_state(plugin: str | Path) -> bytes:
+    path = _require_exact(plugin) if isinstance(plugin, str) else plugin
+    return _default_state_at(path)
+
+
 @lru_cache(maxsize=8)
-def _default_state(name: str) -> bytes:
-    return bytes(_load(name).raw_state)
+def _default_state_at(path: Path) -> bytes:
+    return bytes(_load(path).raw_state)
 
 
 # ----------------------------------------------------------------------------- learn + curve
@@ -176,9 +277,10 @@ def _write_profile(blob: bytearray, noise: Noise, sr: int) -> None:
 class DenoiseState:
     """Spectral De-noise plugin state: chain settings + own profile + dense curve."""
 
-    def __init__(self, noise: np.ndarray, sr: int, reduction_db: float | None = None) -> None:
+    def __init__(self, noise: Noise, sr: int, reduction_db: float | None = None,
+                 *, plugin_path: Path | None = None) -> None:
         cfg = chain_settings()["spectral_denoise"]
-        self.ctx, self.j = _unpack(_default_state(DENOISE_PLUGIN))
+        self.ctx, self.j = _unpack(_default_state(plugin_path or DENOISE_PLUGIN))
         self.el = _elements(self.j)["DenoiserSpectral"]["Value"]
         for k, v in cfg["settings"].items():
             self.el[k]["Value"] = v
@@ -223,7 +325,8 @@ def _window_max(s: np.ndarray, fb: np.ndarray, freqs: np.ndarray) -> np.ndarray:
 
 
 def tune_denoise(noise: Noise, sr: int, reduction_db: float | None = None, rounds: int = 30,
-                 target: float = -122.0, eq_bands: list[str] | None = None) -> tuple[bytes, dict[str, Any]]:
+                 target: float = -122.0, eq_bands: list[str] | None = None,
+                 *, plugin_path: Path | None = None) -> tuple[bytes, dict[str, Any]]:
     """Learn ``noise`` and tune the dense curve until the residual is flat and below -120 dB.
 
     The residual is computed the way RX draws its yellow curve: noise profile minus the
@@ -236,7 +339,8 @@ def tune_denoise(noise: Noise, sr: int, reduction_db: float | None = None, round
     not count them as unevenness. The output of the plugin on the noise is measured once at the end, for the report.
     """
     from im4x_chain.residual import FLATNESS_DB, verdict
-    st = DenoiseState(noise, sr, reduction_db)
+    plugin_path = plugin_path or _require_exact(DENOISE_PLUGIN)
+    st = DenoiseState(noise, sr, reduction_db, plugin_path=plugin_path)
     base = float(st.el["Denoiser Canopy Denoiser Suppression Linked"]["Value"])
     lowest = -(MAX_REDUCTION_DB - base)              # table value v gives reduction base - v
     fb = np.fft.rfftfreq(2048, 1 / sr)
@@ -259,7 +363,7 @@ def tune_denoise(noise: Noise, sr: int, reduction_db: float | None = None, round
             break
         dense = np.clip(dense + step, lowest, 0.0)  # never less than the chain's Reduction
     raw = st.raw(dense)
-    s, _, _ = _residual(_load(DENOISE_PLUGIN), raw, _flat(noise), sr, st.freqs)
+    s, _, _ = _residual(_load(plugin_path), raw, _flat(noise), sr, st.freqs)
     rep = {"residual_max_db": v["max_db"], "residual_spread_db": v["spread_db"],
            "residual_bump_db": v["max_bump_db"], "flat": v["flat"], "passed": v["ok"], "rounds": rnd + 1,
            "reduction_db_at_50_200_1k_5k_15k": np.round(base - np.interp([50, 200, 1000, 5000, 15000],
@@ -352,13 +456,13 @@ def _chunks(x: np.ndarray, sr: int) -> list[tuple[int, int]]:
     return out
 
 
-def _render_jobs(name: str, raw: bytes, sr: int,
+def _render_jobs(path: Path, raw: bytes, sr: int,
                  jobs: list[tuple[int, int, np.ndarray]]) -> list[tuple[int, np.ndarray]]:
     """Worker: process each (keep_from, keep_len, audio with context) with a fresh reset.
 
     Runs in its own process, so the plugin is on that process's main thread and pedalboard
     can reset it and compensate its latency exactly, as for a whole-file render."""
-    p = _load(name)
+    p = _load(path)
     p.raw_state = raw
     out = []
     for k, n, seg in jobs:
@@ -367,12 +471,13 @@ def _render_jobs(name: str, raw: bytes, sr: int,
     return out
 
 
-def _render(name: str, raw: bytes, x: np.ndarray, sr: int, workers: int | None = None) -> np.ndarray:
+def _render(plugin: str | Path, raw: bytes, x: np.ndarray, sr: int, workers: int | None = None) -> np.ndarray:
     xc = (x[:, None] if x.ndim == 1 else x).astype(np.float32)
     y = xc.copy()                                       # digital silence stays as it is
     chunks = _chunks(xc, sr)
     if not chunks:
         return x.copy()
+    path = _require_exact(plugin) if isinstance(plugin, str) else plugin
     ctx = int(CONTEXT_S * sr)
     workers = workers or max(1, min(len(chunks), (os.cpu_count() or 4) - 1))
     groups: list[list[tuple[int, int, np.ndarray]]] = [[] for _ in range(workers)]
@@ -382,10 +487,10 @@ def _render(name: str, raw: bytes, x: np.ndarray, sr: int, workers: int | None =
         groups[i % workers].append((a - a0, b - a, xc[a0:b0]))
         where[i % workers].append(a)
     if workers == 1:
-        results = [_render_jobs(name, raw, sr, groups[0])]
+        results = [_render_jobs(path, raw, sr, groups[0])]
     else:
         with ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn")) as ex:
-            results = list(ex.map(_render_jobs, [name] * workers, [raw] * workers, [sr] * workers, groups))
+            results = list(ex.map(_render_jobs, [path] * workers, [raw] * workers, [sr] * workers, groups))
     for starts, res in zip(where, results):
         for a, (_, seg) in zip(starts, res):
             y[a:a + len(seg)] = seg
@@ -394,7 +499,8 @@ def _render(name: str, raw: bytes, x: np.ndarray, sr: int, workers: int | None =
 
 
 def spectral_denoise(x: np.ndarray, sr: int, reduction_db: float | None = None,
-                     attempts: int = 3, eq_bands: list[str] | None = None) -> tuple[np.ndarray, dict[str, Any]]:
+                     attempts: int = 3, eq_bands: list[str] | None = None,
+                     *, vst3_dirs: Vst3Dirs = ()) -> tuple[np.ndarray, dict[str, Any]]:
     """Learn a noise profile from ``x`` itself, tune the curve, render. Returns (audio, info).
 
     ``eq_bands``: the EQ already applied to ``x``. The plugin gets the profile of ``x`` as it is,
@@ -402,6 +508,7 @@ def spectral_denoise(x: np.ndarray, sr: int, reduction_db: float | None = None,
     the reduction matches RX, where Spectral De-noise runs before the EQ: there the yellow curve
     sees the full low end, gets a deeper reduction, and the EQ cuts the lows once more."""
     tries = []
+    plugin_path = None
     for skip in range(attempts):
         try:
             noise, used = _noise_sample(x, sr, skip)
@@ -410,12 +517,13 @@ def spectral_denoise(x: np.ndarray, sr: int, reduction_db: float | None = None,
                 return x.copy(), {"applied": False, "skipped": f"no noise to learn from ({e})"}
             tries.append({"error": str(e)})
             break
-        raw, rep = tune_denoise(noise, sr, reduction_db, eq_bands=eq_bands)
+        plugin_path = plugin_path or _require_exact(DENOISE_PLUGIN, vst3_dirs)
+        raw, rep = tune_denoise(noise, sr, reduction_db, eq_bands=eq_bands, plugin_path=plugin_path)
         tries.append({"raw": raw, "noise": used, "noise_seconds": round(len(_flat(noise)) / sr, 2), **rep})
         if rep["passed"]:
             break
     best = min((t for t in tries if "raw" in t), key=lambda t: t["residual_max_db"])
-    y = _render(DENOISE_PLUGIN, best.pop("raw"), x, sr)
+    y = _render(plugin_path, best.pop("raw"), x, sr)
     info = {"applied": True, **best, "attempts": len(tries),
             "reduction_db": reduction_db if reduction_db is not None else
             chain_settings()["spectral_denoise"]["settings"]["Denoiser Canopy Denoiser Suppression Linked"]}
@@ -423,9 +531,11 @@ def spectral_denoise(x: np.ndarray, sr: int, reduction_db: float | None = None,
 
 
 def mouth_declick(x: np.ndarray, sr: int, sensitivity: float | None = None,
-                  frequency_skew: float | None = None, click_widening: float | None = None
+                  frequency_skew: float | None = None, click_widening: float | None = None,
+                  *, vst3_dirs: Vst3Dirs = ()
                   ) -> tuple[np.ndarray, dict[str, Any]]:
-    ctx, j = _unpack(_default_state(DECLICK_PLUGIN))
+    path = _require_exact(DECLICK_PLUGIN, vst3_dirs)
+    ctx, j = _unpack(_default_state(path))
     el = _elements(j)["MouthDeclick"]["Value"]
     vals = dict(chain_settings()["mouth_declick"]["settings"])
     for k, v in (("Sensitivity", sensitivity), ("Frequency skew", frequency_skew), ("Click widening", click_widening)):
@@ -433,12 +543,13 @@ def mouth_declick(x: np.ndarray, sr: int, sensitivity: float | None = None,
             vals[k] = float(v)
     for k, v in vals.items():
         el[k]["Value"] = v
-    y = _render(DECLICK_PLUGIN, _pack(ctx, j), x, sr)
+    y = _render(path, _pack(ctx, j), x, sr)
     return y, {k: vals[k] for k in ("Sensitivity", "Frequency skew", "Click widening")}
 
 
 def deplosive(x: np.ndarray, sr: int, sensitivity: float = 5.0, strength: float = 5.0,
-              frequency_limit_hz: float | None = None, force: bool = False) -> tuple[np.ndarray, dict[str, Any]]:
+              frequency_limit_hz: float | None = None, force: bool = False,
+              *, vst3_dirs: Vst3Dirs = ()) -> tuple[np.ndarray, dict[str, Any]]:
     """De-plosive where the recording has plosives. Returns (audio, info); ``info["applied"]``
     says whether the plugin's output was kept (``force`` keeps it always).
 
@@ -454,11 +565,12 @@ def deplosive(x: np.ndarray, sr: int, sensitivity: float = 5.0, strength: float 
                               float(np.clip(round(0.8 * pitch["f0_p5_hz"] / 5) * 5, 60.0, 200.0)))
     # the settings go into the state blob itself: parameters set through pedalboard do not
     # reach ``raw_state``, which is what the render workers load
-    ctx, j = _unpack(_default_state(DEPLOSIVE_PLUGIN))
+    path = _require_exact(DEPLOSIVE_PLUGIN, vst3_dirs)
+    ctx, j = _unpack(_default_state(path))
     el = _elements(j)["DePlosive"]["Value"]
     for k, v in (("Sensitivity", sensitivity), ("Strength", strength), ("Upper Repair Frequency", frequency_limit_hz)):
         el[k]["Value"] = float(v)
-    y = _render(DEPLOSIVE_PLUGIN, _pack(ctx, j), x, sr)
+    y = _render(path, _pack(ctx, j), x, sr)
     events = _plosive_events(x, y, sr)
     hours = len(x) / sr / 3600
     need = max(3, int(np.ceil(PLOSIVES_PER_HOUR * hours)))
@@ -491,35 +603,71 @@ def _plosive_events(x: np.ndarray, y: np.ndarray, sr: int) -> list[tuple[float, 
 # ----------------------------------------------------------------------------- any RX plugin
 
 # RX plugins that do not process audio on their own (links to the RX app, metering)
-NOT_PROCESSORS = ("Connect", "Monitor", "Repair Assistant")
+NOT_PROCESSORS = ("connect", "monitor", "repair assistant")
 
 
-def available_plugins() -> dict[str, str]:
-    """Short name ("De-ess") -> VST3 file name ("RX 12 De-ess.vst3"); the newest RX wins."""
-    out: dict[str, tuple[int, str]] = {}
-    for p in VST3_DIR.glob("RX * *.vst3") if VST3_DIR.is_dir() else []:
-        m = re.match(r"RX (\d+) (.+)\.vst3$", p.name)
-        if m and m.group(2) not in NOT_PROCESSORS:
-            ver, short = int(m.group(1)), m.group(2)
-            if short not in out or ver > out[short][0]:
-                out[short] = (ver, p.name)
-    return {k: v[1] for k, v in sorted(out.items())}
+_RX_FILENAME = re.compile(r"RX (\d+) (.+)\.vst3$", re.IGNORECASE)
 
 
-def plugin_file(name: str) -> str:
-    plugins = available_plugins()
-    if name in plugins.values():
-        return name
-    for short, file in plugins.items():
-        if short.lower() == name.lower() or file.lower() == name.lower():
-            return file
-    raise ValueError(f"RX plugin {name!r} not found in {VST3_DIR} "
-                     f"(available: {', '.join(plugins) or 'none'})")
+def _processors(root: Path) -> Iterator[tuple[str, int, Path]]:
+    for path in _vst3_entries(root):
+        match = _RX_FILENAME.fullmatch(path.name)
+        if match and match[2].casefold() not in NOT_PROCESSORS:
+            yield match[2], int(match[1]), path
 
 
-def plugin_params(name: str) -> dict[str, dict[str, tuple[str, Any]]]:
+def _preferred_processors(root: Path) -> dict[str, tuple[str, int, Path]]:
+    preferred: dict[str, tuple[str, int, Path]] = {}
+    for short, version, path in _processors(root):
+        key = short.casefold()
+        if key not in preferred or version > preferred[key][1]:
+            preferred[key] = (short, version, path)
+    return preferred
+
+
+def available_plugin_paths(vst3_dirs: Vst3Dirs = ()) -> dict[str, Path]:
+    """Short names and absolute paths. The first root wins; within it prefer the newest RX."""
+    found: dict[str, tuple[str, Path]] = {}
+    for root in vst3_search_dirs(vst3_dirs):
+        for key, (short, _, path) in _preferred_processors(root).items():
+            found.setdefault(key, (short, path))
+    return dict(sorted(found.values()))
+
+
+def available_plugins(vst3_dirs: Vst3Dirs = ()) -> dict[str, str]:
+    """Short names and VST3 filenames of available RX processors."""
+    return {short: path.name for short, path in available_plugin_paths(vst3_dirs).items()}
+
+
+def plugin_path(name: str, vst3_dirs: Vst3Dirs = ()) -> Path:
+    """Resolve an extra RX processor by its short name or exact VST3 filename."""
+    key = name.casefold()
+    roots = vst3_search_dirs(vst3_dirs)
+    if _RX_FILENAME.fullmatch(name):
+        for root in roots:
+            for _, _, path in _processors(root):
+                if path.name.casefold() == key:
+                    return path
+    else:
+        for root in roots:
+            found = _preferred_processors(root).get(key)
+            if found is not None:
+                return found[2]
+    raise ValueError(_missing(name, [str(root) for root in roots]))
+
+
+def plugin_file(name: str, vst3_dirs: Vst3Dirs = ()) -> str:
+    return plugin_path(name, vst3_dirs).name
+
+
+def plugin_params(name: str | Path, *, vst3_dirs: Vst3Dirs = ()) -> dict[str, dict[str, tuple[str, Any]]]:
     """Module -> parameter -> (type, default) of an RX plugin, from its state."""
-    _, j = _unpack(_default_state(plugin_file(name)))
+    path = plugin_path(name, vst3_dirs) if isinstance(name, str) else name
+    _, j = _unpack(_default_state(path))
+    return _state_params(j)
+
+
+def _state_params(j: dict[str, Any]) -> dict[str, dict[str, tuple[str, Any]]]:
     out = {}
     for module, el in _elements(j).items():
         vals = {k: (v.get("Type"), v.get("Value")) for k, v in el["Value"].items()
@@ -544,14 +692,18 @@ def _coerce(typ: str, value: Any, what: str) -> Any:
     return float(value)
 
 
-def plugin_state(name: str, settings: dict[str, Any] | None = None) -> tuple[bytes, dict[str, Any]]:
+def plugin_state(name: str, settings: dict[str, Any] | None = None,
+                 *, vst3_dirs: Vst3Dirs = ()) -> tuple[bytes, dict[str, Any]]:
     """The plugin's default state with ``settings`` applied: {"Parameter": value} or
     {"Module.Parameter": value} when two modules have the same parameter name.
     Returns (state, the settings as applied {"Module.Parameter": value})."""
-    file = plugin_file(name)
-    ctx, j = _unpack(_default_state(file))
+    return _plugin_state(plugin_path(name, vst3_dirs), name, settings)
+
+
+def _plugin_state(path: Path, name: str, settings: dict[str, Any] | None) -> tuple[bytes, dict[str, Any]]:
+    ctx, j = _unpack(_default_state(path))
     els = _elements(j)
-    params = plugin_params(file)
+    params = _state_params(j)
     applied = {}
     for key, value in (settings or {}).items():
         if "." in key and key.split(".", 1)[0] in params:
@@ -573,10 +725,11 @@ def plugin_state(name: str, settings: dict[str, Any] | None = None) -> tuple[byt
     return _pack(ctx, j), applied
 
 
-def rx_plugin(x: np.ndarray, sr: int, name: str, settings: dict[str, Any] | None = None
+def rx_plugin(x: np.ndarray, sr: int, name: str, settings: dict[str, Any] | None = None,
+              *, vst3_dirs: Vst3Dirs = ()
               ) -> tuple[np.ndarray, dict[str, Any]]:
     """Any RX VST3 plugin with its default settings plus ``settings``. Rendered like the
     chain's own RX stages: non-silent stretches in pieces with context, on all cores."""
-    raw, applied = plugin_state(name, settings)
-    file = plugin_file(name)
-    return _render(file, raw, x, sr), {"plugin": file, "settings": applied}
+    path = plugin_path(name, vst3_dirs)
+    raw, applied = _plugin_state(path, name, settings)
+    return _render(path, raw, x, sr), {"plugin": path.name, "settings": applied}

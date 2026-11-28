@@ -38,7 +38,7 @@ def speechlike(levels_db: list[float], phrase_s: float = 2.0, pause_s: float = 0
 
 def _have_rx_plugins() -> bool:
     from im4x_chain import rx_plugins
-    return all((rx_plugins.VST3_DIR / n).exists() for n in (rx_plugins.DENOISE_PLUGIN, rx_plugins.DECLICK_PLUGIN))
+    return all(r["status"] == "found" for r in rx_plugins.diagnose_rx_plugins())
 
 
 needs_rx_plugins = pytest.mark.skipif(not _have_rx_plugins(), reason="RX 12 VST3 plugins not installed")

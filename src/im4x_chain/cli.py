@@ -9,7 +9,7 @@ EQ -> De-plosive (where needed) -> Mouth De-click -> Spectral De-noise -> Gate -
     im4x-chain measure FILES_OR_DIRS...
     im4x-chain config [--init [--force]] [--path] [--config PATH]
     im4x-chain import-rx [PRESET] [--eq] [--dry-run] [--config PATH]
-    im4x-chain plugins [NAME]
+    im4x-chain plugins [NAME] [--config PATH]
 
 Files are changed in place unless ``-o`` is given. Exit code 1 if any file failed.
 Settings: built-in defaults < the config file (``im4x-chain config --path``) < flags.
@@ -72,6 +72,7 @@ def _process(a: argparse.Namespace) -> int:
                                 release=a.comp_release, knee=a.comp_knee, makeup=a.comp_makeup)},
             gate_opts=cfg.get("gate"), deplosive_opts=cfg.get("deplosive"), declick_opts=cfg.get("declick"),
             plugins=None if a.no_plugins else cfg.get("plugins"),
+            rx_vst3_dirs=cfg.get("rx", {}).get("vst3_dirs", ()),
             output_dir=a.output_dir, progress=progress if pf is not None else None,
             jobs=a.jobs if a.jobs is not None else cfg.get("process", {}).get("jobs", 2))
     finally:
@@ -142,18 +143,21 @@ def _config(a: argparse.Namespace) -> int:
 
 def _plugins(a: argparse.Namespace) -> int:
     from im4x_chain import rx_plugins
+    cfg, _ = config.load(a.config)
+    dirs = cfg.get("rx", {}).get("vst3_dirs", ())
     if not a.name:
-        found = rx_plugins.available_plugins()
-        print(f"RX plugins in {rx_plugins.VST3_DIR}:")
-        for short, file in found.items():
-            print(f"  {short:<20} {file}")
+        found = rx_plugins.available_plugin_paths(dirs)
+        print("RX plugins:")
+        for short, path in found.items():
+            print(f"  {short:<20} {path}")
         if not found:
-            print("  (none; another folder: IZOTOPE_RX_VST3_DIR)")
+            checked = ", ".join(str(root) for root in rx_plugins.vst3_search_dirs(dirs))
+            print(f"  (none; checked: {checked})")
         print('\nparameters of one: im4x-chain plugins "De-ess"')
         return 0
-    file = rx_plugins.plugin_file(a.name)
-    params = rx_plugins.plugin_params(file)
-    print(f"# {file}: parameters and their defaults, for [plugins.settings]")
+    path = rx_plugins.plugin_path(a.name, dirs)
+    params = rx_plugins.plugin_params(path)
+    print(f"# {path}: parameters and their defaults, for [plugins.settings]")
     names = [p for ps in params.values() for p in ps]
     for module, ps in params.items():
         print(f"\n# module {module}")
@@ -249,6 +253,7 @@ def main(argv: list[str] | None = None) -> int:
 
     pl = sub.add_parser("plugins", help="list RX plugins for [[plugins]] in the config, or one plugin's parameters")
     pl.add_argument("name", nargs="?", help='plugin, e.g. "De-ess"')
+    pl.add_argument("--config", metavar="PATH", help="another settings file")
     pl.set_defaults(func=_plugins)
 
     ir = sub.add_parser("import-rx", help="take settings from an RX Module Chain preset into the config")

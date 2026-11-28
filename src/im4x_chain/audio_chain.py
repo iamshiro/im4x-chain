@@ -107,7 +107,8 @@ def process_file(path: Path, use_leveler: bool = True, use_loudness: bool = True
                  progress: Progress | None = None, use_gate: bool = True,
                  gate_opts: dict[str, Any] | None = None, deplosive_opts: dict[str, float] | None = None,
                  declick_opts: dict[str, float] | None = None,
-                 plugins: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+                 plugins: list[dict[str, Any]] | None = None,
+                 rx_vst3_dirs: rx_plugins.Vst3Dirs = ()) -> dict[str, Any]:
     """``eq_bands``: None = default EQ (low cut matched to the voice, 70-120 Hz, and an
     18 kHz low-pass), [] = no EQ. ``use_deplosive``: run De-plosive and keep it where needed.
     ``denoise_reduction_db``: None = the chain's Reduction (16 dB).
@@ -118,7 +119,7 @@ def process_file(path: Path, use_leveler: bool = True, use_loudness: bool = True
 
     ``plugins``: extra RX plugins, each {"name": "De-ess", "after": "leveler", "settings": {...}};
     ``after`` is a stage of the chain or "start" (before the EQ). A plugin keeps its place even
-    when that stage is switched off."""
+    when that stage is switched off. ``rx_vst3_dirs`` are the configured VST3 search roots."""
     emit = progress or (lambda _event: None)
 
     def notify(event: dict[str, Any]) -> None:
@@ -183,7 +184,7 @@ def process_file(path: Path, use_leveler: bool = True, use_loudness: bool = True
 
     def plugins_after(place: str) -> None:
         for sid, pl in extra.get(place, []):
-            stage(sid, rx_plugins.rx_plugin, pl["name"], pl.get("settings"))
+            stage(sid, rx_plugins.rx_plugin, pl["name"], pl.get("settings"), vst3_dirs=rx_vst3_dirs)
 
     plugins_after("start")
     applied_eq: list[str] = []
@@ -201,13 +202,14 @@ def process_file(path: Path, use_leveler: bool = True, use_loudness: bool = True
             entry["eq"]["voice"] = voice
     plugins_after("eq")
     if use_deplosive:
-        stage("deplosive", rx_plugins.deplosive, **(deplosive_opts or {}))
+        stage("deplosive", rx_plugins.deplosive, vst3_dirs=rx_vst3_dirs, **(deplosive_opts or {}))
     plugins_after("deplosive")
     if use_declick:
-        stage("declick", rx_plugins.mouth_declick, **(declick_opts or {}))
+        stage("declick", rx_plugins.mouth_declick, vst3_dirs=rx_vst3_dirs, **(declick_opts or {}))
     plugins_after("declick")
     if use_denoise:
-        stage("denoise", rx_plugins.spectral_denoise, denoise_reduction_db, eq_bands=applied_eq)
+        stage("denoise", rx_plugins.spectral_denoise, denoise_reduction_db,
+              eq_bands=applied_eq, vst3_dirs=rx_vst3_dirs)
     plugins_after("denoise")
     if use_gate:
         stage("gate", gate, **(gate_opts or {}))
@@ -294,7 +296,7 @@ def process_files(paths: list[str], output_dir: str | None = None, jobs: int = 1
         parse_band(b)
     for pl in opts.get("plugins") or []:           # unknown plugin or parameter: fail before any file
         if pl.get("enabled", True):
-            rx_plugins.plugin_state(pl["name"], pl.get("settings"))
+            rx_plugins.plugin_state(pl["name"], pl.get("settings"), vst3_dirs=opts.get("rx_vst3_dirs", ()))
     files = expand_paths(paths)
     _check_outputs(files, output_dir)
     opts["output_dir"] = Path(output_dir) if output_dir else None

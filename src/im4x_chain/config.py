@@ -39,6 +39,7 @@ _DECLICK = _RX["mouth_declick"]["settings"]
 # section -> key -> (type, default or None when the default is computed per file)
 SCHEMA: dict[str, dict[str, tuple[type, Any]]] = {
     "process": {"jobs": (int, 2)},
+    "rx": {"vst3_dirs": (list, [])},
     "stages": {s: (bool, True) for s in STAGES},
     "eq": {"bands": (list, None)},
     "deplosive": {"sensitivity": (float, 5.0), "strength": (float, 5.0), "frequency_limit_hz": (float, None)},
@@ -61,6 +62,7 @@ AUTO = {("eq", "bands"): ("по голосу: hp:70..120:4 (срез под ни
 
 NOTES = {
     "process": "jobs — сколько файлов обрабатывать одновременно (как --jobs; 2 быстрее всего)",
+    "rx": "каталоги VST3 по порядку; сначала IZOTOPE_RX_VST3_DIR, затем этот список, затем системные пути",
     "stages": "этапы цепочки: false — выключить (как --no-<этап>)",
     "eq": "полосы EQ; без bands — срез низа по голосу (70-120 Hz) + lp:18000:8.\n"
           "# формат полосы: hp:F[:порядок] lp:F[:порядок] peak:F:dB[:Q] lowshelf:F:dB[:Q] highshelf:F:dB[:Q]",
