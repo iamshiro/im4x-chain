@@ -134,6 +134,39 @@ def load(path: str | os.PathLike | None = None) -> tuple[dict[str, dict[str, Any
     return out, p
 
 
+def save_rx_vst3_dirs(path: Path, dirs: list[str]) -> None:
+    """Update the RX search directories while preserving the rest of the TOML document."""
+    import tempfile
+
+    import tomlkit
+
+    _check("rx", "vst3_dirs", dirs)
+    path = path.resolve()
+    try:
+        original = path.read_bytes().decode("utf-8")
+    except FileNotFoundError:
+        original = ""
+    doc = tomlkit.parse(original)
+    rx = doc.setdefault("rx", tomlkit.table())
+    if not isinstance(rx, dict):
+        raise ValueError("config: rx must be a section [rx]")
+    if rx.get("vst3_dirs") == dirs:
+        return
+    rx["vst3_dirs"] = dirs
+    updated = tomlkit.dumps(doc)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="wb", dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(updated.encode("utf-8"))
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def _check_plugins(value: Any) -> list[dict[str, Any]]:
     """[[plugins]] tables: name, after, optional settings and enabled. The plugin and its
     parameter names are checked when the chain starts (that needs the plugin itself)."""

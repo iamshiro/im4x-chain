@@ -14,6 +14,7 @@ dependencies = [
   "pedalboard>=0.9.26",
   "scipy>=1.11",
   "soundfile>=0.12",
+  "tomlkit>=0.13",
 ]
 
 [project.scripts]
